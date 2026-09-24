@@ -5257,6 +5257,13 @@ static bool linqu_uapi_init_bridge(BusControllerDev *ubc_dev)
         ubc_dev->linqu_uapi_last_error = 2;
         return false;
     }
+    if (linqu_ub_bridge_enable_async_pto_ub_gm(
+            ubc_dev->linqu_uapi_bridge) != 0) {
+        ubc_dev->linqu_uapi_last_error = 16;
+        linqu_ub_bridge_free(ubc_dev->linqu_uapi_bridge);
+        ubc_dev->linqu_uapi_bridge = NULL;
+        return false;
+    }
     if (linqu_ub_bridge_register_endpoint(ubc_dev->linqu_uapi_bridge,
                                           LINQU_UAPI_ENDPOINT_ID,
                                           LINQU_UAPI_ENTITY_ID) != 0) {
@@ -6258,11 +6265,7 @@ static int linqu_uapi_poll_completion(BusControllerDev *ubc_dev,
 {
     int rc;
 
-    /*
-     * The bridge waits synchronously for a Simpler PTO worker.  That worker
-     * calls back into this QEMU device to perform UB_GM accesses, so it must
-     * be able to acquire the BQL while the main loop waits for completion.
-     */
+    /* The PTO worker may call back into this device while CQ is polled. */
     g_assert(qemu_mutex_iothread_locked());
     qemu_mutex_unlock_iothread();
     rc = linqu_ub_bridge_poll_completion(ubc_dev->linqu_uapi_bridge,
@@ -6498,6 +6501,24 @@ static void linqu_uapi_kick_bh(void *opaque)
         linqu_uapi_kick(ubc_dev, batch);
     }
     ubc_dev->linqu_uapi_kick_running = false;
+}
+
+static void linqu_uapi_bridge_join_and_free(BusControllerDev *ubc_dev)
+{
+    LinquUbBridge *bridge = ubc_dev->linqu_uapi_bridge;
+
+    if (!bridge) {
+        return;
+    }
+    ubc_dev->linqu_uapi_bridge = NULL;
+    ubc_dev->linqu_uapi_bridge_ready = true;
+    if (qemu_mutex_iothread_locked()) {
+        qemu_mutex_unlock_iothread();
+        linqu_ub_bridge_free(bridge);
+        qemu_mutex_lock_iothread();
+    } else {
+        linqu_ub_bridge_free(bridge);
+    }
 }
 
 static void linqu_uapi_schedule_kick(BusControllerDev *ubc_dev, uint32_t batch)
@@ -6752,6 +6773,7 @@ static void ub_bus_controller_dev_reset(DeviceState *device)
     bool had_authorization = authorization != NULL;
     bool obmm_async_reset = false;
 
+    linqu_uapi_bridge_join_and_free(ubc_dev);
     qemu_log("GSVA_HOME_RESET closed=%" PRIu64 "\n",
              gsva_home_reset(&ubc_dev->gsva_home));
     ubc_void_pending_responses_cleanup(ubc_dev);
@@ -6776,10 +6798,6 @@ static void ub_bus_controller_dev_reset(DeviceState *device)
 
     ubc_dev->linqu_uapi_kick_pending = false;
     ubc_dev->linqu_uapi_kick_batch = 0;
-    if (ubc_dev->linqu_uapi_bridge) {
-        linqu_ub_bridge_free(ubc_dev->linqu_uapi_bridge);
-        ubc_dev->linqu_uapi_bridge = NULL;
-    }
     linqu_ub_gm_registry_free(ubc_dev->linqu_uapi_ub_gm_registry);
     ubc_dev->linqu_uapi_ub_gm_registry = NULL;
     ubc_dev->linqu_uapi_bridge_ready = false;
@@ -11961,6 +11979,7 @@ static void ub_bus_controller_dev_finalize(Object *object)
     BusControllerDev *ubc_dev = BUS_CONTROLLER_DEV(object);
     g_autoptr(LinquBridgeLock) guard = linqu_bridge_lock(&ubc_dev->linqu_uapi_lock);
 
+    linqu_uapi_bridge_join_and_free(ubc_dev);
     ubc_void_pending_responses_cleanup(ubc_dev);
     if (ubc_dev->voided_transaction_bh) {
         qemu_bh_delete(ubc_dev->voided_transaction_bh);
@@ -11974,10 +11993,6 @@ static void ub_bus_controller_dev_finalize(Object *object)
     linqu_ub_gm_registry_free(ubc_dev->linqu_uapi_ub_gm_registry);
     ubc_dev->linqu_uapi_ub_gm_registry = NULL;
     gsva_home_destroy(&ubc_dev->gsva_home);
-    if (ubc_dev->linqu_uapi_bridge) {
-        linqu_ub_bridge_free(ubc_dev->linqu_uapi_bridge);
-        ubc_dev->linqu_uapi_bridge = NULL;
-    }
     if (ubc_dev->remote_memory_model_timer) {
         timer_free(ubc_dev->remote_memory_model_timer);
         ubc_dev->remote_memory_model_timer = NULL;

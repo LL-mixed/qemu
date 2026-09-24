@@ -177,6 +177,7 @@ typedef struct LinquUbBridge LinquUbBridge;
 
 LinquUbBridge *linqu_ub_bridge_new_from_yaml(const char *path);
 void linqu_ub_bridge_free(LinquUbBridge *bridge);
+int linqu_ub_bridge_enable_async_pto_ub_gm(LinquUbBridge *bridge);
 int linqu_ub_bridge_register_endpoint(LinquUbBridge *bridge,
                                       uint16_t endpoint_id,
                                       uint32_t entity_id);
