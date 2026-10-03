@@ -1111,6 +1111,12 @@ static void ub_async_load_replay_command(UbAsyncLoadDeviceState *state,
         state->last_error = UB_ASYNC_LOAD_ERROR_CPU;
         goto out;
     }
+    if ((command == 1 || command == 2) &&
+        ub_async_load_ring_sync_consumer(state) &&
+        state->event_consumer_sequence != state->event_producer_sequence) {
+        state->last_error = UB_ASYNC_LOAD_ERROR_BUSY;
+        goto out;
+    }
     if (command == 1) {
         accepted = ub_async_load_cpu_resume(
             current_cpu, state->replay_context_id,
