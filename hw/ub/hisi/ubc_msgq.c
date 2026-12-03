@@ -1103,17 +1103,18 @@ void ub_link_process_incoming_message(BusControllerState *s, UBLinkState *link)
         /* RDMA WRITE (msg_code=4): remote node writes to our memory directly */
         if (header->msgetah.msg_code == UB_MSG_CODE_URMA_WRITE &&
             s->ubc_dev && len > sizeof(MsgPktHeader) + sizeof(UBCWritePayloadHdr)) {
-            uint32_t dst_jetty = header->deid & 0xFFFFF;
+            uint32_t remote_tid = header->deid & 0xFFFFF;
             const UBCWritePayloadHdr *write_hdr = (const UBCWritePayloadHdr *)
                 ((uint8_t *)buf + sizeof(MsgPktHeader));
             const uint8_t *data = (uint8_t *)buf + sizeof(MsgPktHeader) + sizeof(UBCWritePayloadHdr);
             uint32_t data_len = len - sizeof(MsgPktHeader) - sizeof(UBCWritePayloadHdr);
 
-            qemu_log("ubc_msgq: RDMA WRITE dst_jetty=%u remote_addr=%#" PRIx64 " len=%u\n",
-                     dst_jetty, write_hdr->remote_addr, data_len);
+            qemu_log("ubc_msgq: RDMA WRITE remote_tid=%u remote_addr=%#" PRIx64 " len=%u\n",
+                     remote_tid, write_hdr->remote_addr, data_len);
 
             /* Write data directly to the specified remote address */
-            ubc_handle_urma_rx_write(s->ubc_dev, dst_jetty, write_hdr->remote_addr, data, data_len);
+            ubc_handle_urma_rx_write(s->ubc_dev, remote_tid,
+                                     write_hdr->remote_addr, data, data_len);
             g_free(buf);
             continue;
         }

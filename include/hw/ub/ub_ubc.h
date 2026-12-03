@@ -417,7 +417,7 @@ void ubc_handle_urma_rx_data(BusControllerDev *ubc_dev, uint32_t dst_jetty,
                               uint32_t src_jetty, uint32_t src_scna,
                               const uint8_t src_eid[16],
                               const uint8_t *data, uint32_t data_len);
-void ubc_handle_urma_rx_write(BusControllerDev *ubc_dev, uint32_t dst_jetty,
+void ubc_handle_urma_rx_write(BusControllerDev *ubc_dev, uint32_t remote_tid,
                               uint64_t remote_addr, const uint8_t *data,
                               uint32_t data_len);
 
@@ -489,7 +489,7 @@ typedef struct QEMU_PACKED UBCReadReqPld {
     uint32_t src_jetty_id;
     uint64_t remote_addr;
     uint32_t read_len;
-    uint32_t rmt_obj_id;
+    uint32_t remote_tid;
 } UBCReadReqPld;
 
 /* READ response payload (sent from remote back to requester) */

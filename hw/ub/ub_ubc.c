@@ -1754,6 +1754,7 @@ typedef struct QEMU_PACKED UBCCtrlqBaseBlock {
 #define UDMA_SQE_OPCODE_READ               0x06  /* UDMA_OPC_READ */
 #define UDMA_SQE_OPCODE_CAS                0x07  /* UDMA_OPC_CAS */
 #define UDMA_SQE_OPCODE_FAA                0x0b  /* UDMA_OPC_FAA */
+#define UDMA_SEGMENT_TID_MAX                0xfffff
 
 /* Jetty state machine values (matches guest enum jetty_state) */
 #define JETTY_STATE_RESET   0
@@ -9580,7 +9581,7 @@ static void ubc_send_data_to_remote_ex(BusControllerDev *ubc_dev, UBCJettyState 
         /* DW6: sjetty/rjetty */
         hdr->sjetty = js->jetty_id;
         hdr->jetty_en = 1;
-        /* Store dst_jetty in the deid field (DW4) */
+        /* SEND carries a destination jetty; WRITE carries a segment TID. */
         hdr->deid = rmt_obj_id & 0xFFFFF;
 
         /* MsgExtendedHeader (DW7): use different msg_code for WRITE vs SEND */
@@ -9718,7 +9719,7 @@ static void ubc_generate_cqe(BusControllerDev *ubc_dev, UBCJettyState *js,
                               uint32_t rmt_idx, const uint8_t *rmt_eid);
 
 static void ubc_send_read_request(BusControllerDev *ubc_dev, UBCJettyState *js,
-                                   uint32_t rmt_obj_id, const uint8_t *rmt_eid,
+                                   uint32_t remote_tid, const uint8_t *rmt_eid,
                                    uint64_t remote_addr, uint32_t read_len,
                                    uint32_t req_id)
 {
@@ -9730,8 +9731,8 @@ static void ubc_send_read_request(BusControllerDev *ubc_dev, UBCJettyState *js,
 
     ubc_try_fill_dcna_from_rmt_eid(ub_dev, rmt_eid, &dcna);
     if (dcna == 0) {
-        qemu_log("ubc READ_REQ: unresolved remote dcna for jetty=%u rmt_obj_id=%u; refusing fallback request\n",
-                 js->jetty_id, rmt_obj_id);
+        qemu_log("ubc READ_REQ: unresolved remote dcna for jetty=%u tid=%u\n",
+                 js->jetty_id, remote_tid);
         return;
     }
     fm_link = ubc_find_fm_link(ub_dev, &dcna);
@@ -9758,7 +9759,7 @@ static void ubc_send_read_request(BusControllerDev *ubc_dev, UBCJettyState *js,
     hdr->nth.dcna = dcna;
     hdr->sjetty = js->jetty_id;
     hdr->jetty_en = 1;
-    hdr->deid = rmt_obj_id & 0xFFFFF;
+    hdr->deid = remote_tid & 0xFFFFF;
     hdr->msgetah.msg_code = UB_MSG_CODE_URMA_READ_REQ;
     hdr->msgetah.type = 1;
     hdr->msgetah.plen = sizeof(UBCReadReqPld) & 0xFFF;
@@ -9767,7 +9768,7 @@ static void ubc_send_read_request(BusControllerDev *ubc_dev, UBCJettyState *js,
     req->src_jetty_id = js->jetty_id;
     req->remote_addr = remote_addr;
     req->read_len = read_len;
-    req->rmt_obj_id = rmt_obj_id;
+    req->remote_tid = remote_tid;
 
     int rc = ub_link_write_message(link, pkt, total_len, &local_err);
     if (rc < 0) {
@@ -9784,6 +9785,12 @@ static void ubc_send_read_request(BusControllerDev *ubc_dev, UBCJettyState *js,
     g_free(pkt);
 }
 
+static bool ubc_urma_segment_tid_valid(BusControllerDev *ubc_dev, uint32_t tid)
+{
+    return ubc_dev && ubc_dev->ummu && tid && tid <= UDMA_SEGMENT_TID_MAX &&
+           ubc_dma_as(ubc_dev) != &address_space_memory;
+}
+
 /*
  * Handle an incoming RDMA READ request from a remote node.
  * Read data from local guest memory and send a READ_RESP back.
@@ -9798,7 +9805,6 @@ void ubc_handle_read_request(BusControllerDev *ubc_dev,
     Error *local_err = NULL;
     uint32_t read_len = req->read_len;
     uint32_t status = 0;
-    uint32_t dma_tid = UBC_DMA_TID_AUTO;
 
     ubc_close_dma_fallback_window(ubc_dev, "read_request");
 
@@ -9845,17 +9851,12 @@ void ubc_handle_read_request(BusControllerDev *ubc_dev,
     resp->data_len = read_len;
     resp->status = status;
 
-    if (req->rmt_obj_id < UBC_MAX_JETTIES &&
-        ubc_dev->jetties[req->rmt_obj_id].active) {
-        dma_tid = ubc_tid_or_auto(ubc_dev->jetties[req->rmt_obj_id].sqe_token_id);
-    }
-
-    /* Read from guest memory at the requested address */
-    MemTxResult ret = ubc_dma_read_data_tid(ubc_dev, req->remote_addr,
-                                            data_out, read_len, dma_tid);
-    if (ret != MEMTX_OK) {
-        qemu_log("ubc READ_RESP: DMA read from %#" PRIx64 " failed\n",
-                 (uint64_t)req->remote_addr);
+    /* A remote memory operation translates through the registered segment. */
+    if (!ubc_urma_segment_tid_valid(ubc_dev, req->remote_tid) ||
+        ubc_dma_read_local_data_tid_strict(ubc_dev, req->remote_addr, data_out,
+                                           read_len, req->remote_tid) != MEMTX_OK) {
+        qemu_log("ubc READ_RESP: DMA read from %#" PRIx64 " failed tid=%u\n",
+                 (uint64_t)req->remote_addr, req->remote_tid);
         resp->status = 1;  /* error */
         resp->data_len = 0;
     }
@@ -10669,38 +10670,26 @@ void ubc_handle_urma_rx_data(BusControllerDev *ubc_dev, uint32_t dst_jetty,
  * Unlike SEND/RECV, WRITE writes directly to the specified remote_addr
  * without consuming an RQ entry.
  */
-void ubc_handle_urma_rx_write(BusControllerDev *ubc_dev, uint32_t dst_jetty,
+void ubc_handle_urma_rx_write(BusControllerDev *ubc_dev, uint32_t remote_tid,
                               uint64_t remote_addr, const uint8_t *data,
                               uint32_t data_len)
 {
-    UBCJettyState *js;
+    if (!ubc_urma_segment_tid_valid(ubc_dev, remote_tid)) {
+        qemu_log("ubc URMA RX WRITE: invalid segment TID %u\n", remote_tid);
+        return;
+    }
 
     ubc_close_dma_fallback_window(ubc_dev, "urma_rx_write");
 
-    qemu_log("ubc URMA RX WRITE: dst_jetty=%u remote_addr=%#" PRIx64 " len=%u\n",
-             dst_jetty, remote_addr, data_len);
-
-    if (!ubc_dev || dst_jetty >= UBC_MAX_JETTIES) {
-        qemu_log("ubc URMA RX WRITE: dst_jetty %u out of range\n", dst_jetty);
+    if (ubc_dma_write_local_data_tid_strict(ubc_dev, remote_addr, data,
+                                            data_len, remote_tid) != MEMTX_OK) {
+        qemu_log("ubc URMA RX WRITE: DMA write to %#" PRIx64 " failed tid=%u\n",
+                 remote_addr, remote_tid);
         return;
     }
 
-    if (!ubc_dev->jetties[dst_jetty].active) {
-        qemu_log("ubc URMA RX WRITE: dst jetty %u not active\n", dst_jetty);
-        return;
-    }
-    js = &ubc_dev->jetties[dst_jetty];
-
-    /* For WRITE: directly write to remote_addr, no RQ consumption */
-    if (ubc_dma_write_data_tid(ubc_dev, remote_addr, data, data_len,
-                               ubc_tid_or_auto(js->sqe_token_id)) != MEMTX_OK) {
-        qemu_log("ubc URMA RX WRITE: DMA write to %#" PRIx64 " failed\n",
-                 remote_addr);
-        return;
-    }
-
-    qemu_log("ubc URMA RX WRITE: wrote %u bytes to %#" PRIx64 "\n",
-             data_len, remote_addr);
+    qemu_log("ubc URMA RX WRITE: wrote %u bytes to %#" PRIx64 " tid=%u\n",
+             data_len, remote_addr, remote_tid);
     /* No CQE generated for WRITE on the receive side (sender gets completion) */
 }
 
