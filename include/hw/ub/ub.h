@@ -140,6 +140,7 @@ typedef struct NeighborInfo {
     UbGuid remote_neighbor_guid;
     bool remote_primary_cna_valid;
     uint32_t remote_primary_cna;
+    uint32_t remote_port_cna;
     bool remote_bus_instance_guid_valid;
     bool remote_cfg_notify_sent;
     uint8_t remote_cfg_notify_attempts;
@@ -159,6 +160,7 @@ typedef struct UbPortInfo {
 
 typedef struct UBRemotePortSnapshot {
     bool link_up;
+    uint32_t port_cna;
     uint16_t local_port_idx;
     uint16_t neighbor_port_idx;
     UbGuid neighbor_guid;
@@ -196,6 +198,7 @@ struct UBDevice {
     uint32_t eid;
     uint32_t bus_instance_eid;
     uint32_t cna;
+    bool independent_port_cna;
     uint32_t ue_idx;
     uint32_t rst_cnt;
     bool host_dev;
@@ -347,6 +350,8 @@ bool ub_sync_local_device_cfg_from_snapshot(UBDevice *dev, bool *changed,
                                             Error **errp);
 uint32_t ub_default_cna_for_device(UBDevice *dev);
 void ub_set_device_cna(UBDevice *dev, uint32_t cna);
+uint32_t ub_get_port_cna(UBDevice *dev, uint32_t port_idx);
+void ub_set_port_cna(UBDevice *dev, uint32_t port_idx, uint32_t cna);
 bool ub_device_has_remote_only_neighbor(UBDevice *dev);
 void ub_program_route_table(UBDevice *dev);
 void ub_register_ers(UBDevice *dev, uint8_t region_num,

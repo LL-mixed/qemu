@@ -67,7 +67,9 @@ int ub_fm_set_snapshot_topology_source(const char *name,
                                        const UBFMTopologyLinkDesc *links,
                                        size_t nr_links,
                                        Error **errp);
-int ub_fm_load_topology_snapshot_from_file(const char *path, Error **errp);
+int ub_fm_load_topology_snapshot_from_file(const char *path,
+                                           bool independent_port_cna,
+                                           Error **errp);
 void ub_fm_set_topology_link(const char *a_device_id, uint32_t a_port_idx,
                              const char *b_device_id, uint32_t b_port_idx,
                              bool link_up);

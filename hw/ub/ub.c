@@ -149,6 +149,7 @@ static void ub_fill_remote_port_snapshot(UBDevice *dev, uint32_t port_idx,
     port_basic = (ConfigPortBasic *)(dev->config + emulated_offset);
     port_basic_raw = dev->config + emulated_offset;
     port->link_up = port_basic_raw[UB_PORT_PHYSICAL_PORT_LINK_STATUS] != 0;
+    port->port_cna = port_basic->port_cna;
     port->neighbor_port_idx = port_basic->neighbor_port_info.neighbor_port_idx;
     port->neighbor_guid = port_basic->neighbor_port_info.neighbot_port_guid;
 }
@@ -200,6 +201,7 @@ int ub_publish_device_snapshot(UBDevice *dev, Error **errp)
         snprintf(section, sizeof(section), "port%u", i);
         g_key_file_set_uint64(keyfile, section, "local_port_idx", port.local_port_idx);
         g_key_file_set_uint64(keyfile, section, "link_up", port.link_up ? 1 : 0);
+        g_key_file_set_uint64(keyfile, section, "port_cna", port.port_cna);
         g_key_file_set_uint64(keyfile, section, "neighbor_port_idx", port.neighbor_port_idx);
         neighbor_guid_str = g_malloc0(UB_DEV_GUID_STRING_LENGTH + 1);
         ub_device_get_str_from_guid(&port.neighbor_guid, neighbor_guid_str,
@@ -308,6 +310,8 @@ static bool ub_load_remote_device_snapshot_from_path(const char *path,
             g_key_file_get_uint64(keyfile, section, "local_port_idx", NULL);
         snapshot->ports[i].link_up =
             g_key_file_get_uint64(keyfile, section, "link_up", NULL) != 0;
+        snapshot->ports[i].port_cna =
+            g_key_file_get_uint64(keyfile, section, "port_cna", NULL);
         snapshot->ports[i].neighbor_port_idx =
             g_key_file_get_uint64(keyfile, section, "neighbor_port_idx", NULL);
         neighbor_guid_str = g_key_file_get_string(keyfile, section, "neighbor_guid", NULL);
@@ -364,6 +368,8 @@ static bool ub_store_remote_device_snapshot_to_path(const char *path,
                               snapshot->ports[i].local_port_idx);
         g_key_file_set_uint64(keyfile, section, "link_up",
                               snapshot->ports[i].link_up ? 1 : 0);
+        g_key_file_set_uint64(keyfile, section, "port_cna",
+                              snapshot->ports[i].port_cna);
         g_key_file_set_uint64(keyfile, section, "neighbor_port_idx",
                               snapshot->ports[i].neighbor_port_idx);
         ub_device_get_str_from_guid((UbGuid *)&snapshot->ports[i].neighbor_guid,
@@ -449,7 +455,13 @@ bool ub_load_remote_device_snapshot_by_cna(uint32_t cna,
             continue;
         }
 
-        if (candidate.primary_cna == (cna & 0x00ffffffU)) {
+        uint32_t target = cna & 0x00ffffffU;
+        bool matches = candidate.primary_cna == target;
+
+        for (uint32_t i = 0; target && !matches && i < candidate.port_num; i++) {
+            matches = candidate.ports[i].port_cna == target;
+        }
+        if (matches) {
             *snapshot = candidate;
             g_dir_close(dir);
             return true;
@@ -838,6 +850,26 @@ uint32_t ub_default_cna_for_device(UBDevice *dev)
     return cna;
 }
 
+static ConfigPortBasic *ub_port_basic(UBDevice *dev, uint32_t port_idx)
+{
+    uint64_t offset = UB_PORT_SLICE_START + port_idx * UB_PORT_SZ;
+
+    return (ConfigPortBasic *)(dev->config +
+                               ub_cfg_offset_to_emulated_offset(offset, true));
+}
+
+uint32_t ub_get_port_cna(UBDevice *dev, uint32_t port_idx)
+{
+    return port_idx < dev->port.port_num ? ub_port_basic(dev, port_idx)->port_cna : 0;
+}
+
+void ub_set_port_cna(UBDevice *dev, uint32_t port_idx, uint32_t cna)
+{
+    if (port_idx < dev->port.port_num) {
+        ub_port_basic(dev, port_idx)->port_cna = cna & 0x00ffffffU;
+    }
+}
+
 void ub_set_device_cna(UBDevice *dev, uint32_t cna)
 {
     UbCfg0Basic *cfg0_basic;
@@ -858,16 +890,15 @@ void ub_set_device_cna(UBDevice *dev, uint32_t cna)
     cfg0_basic = (UbCfg0Basic *)(dev->config + emulated_offset);
     cfg0_basic->net_addr_info.primary_cna = cna;
 
-    for (i = 0; i < dev->port.port_num; i++) {
-        uint64_t port_offset = ub_cfg_offset_to_emulated_offset(UB_PORT_SLICE_START +
-                                                                i * UB_PORT_SZ, true);
-        ConfigPortBasic *port_basic = (ConfigPortBasic *)(dev->config + port_offset);
-
-        port_basic->port_cna = cna;
+    if (!dev->independent_port_cna) {
+        for (i = 0; i < dev->port.port_num; i++) {
+            ub_set_port_cna(dev, i, cna);
+        }
     }
 }
 
-static uint32_t ub_route_entry_for_port(UBDevice *dev, uint32_t port_idx)
+static uint32_t ub_route_entry_for_port(UBDevice *dev, uint32_t port_idx,
+                                        bool port_address)
 {
     NeighborInfo *info;
     uint32_t remote_cna = 0;
@@ -881,7 +912,13 @@ static uint32_t ub_route_entry_for_port(UBDevice *dev, uint32_t port_idx)
         return 0;
     }
 
-    if (info->is_remote_neighbor) {
+    if (port_address) {
+        remote_cna = info->is_remote_neighbor ? info->remote_port_cna :
+                     ub_get_port_cna(info->neighbor_dev, info->neighbor_port_idx);
+        if (!remote_cna) {
+            return 0;
+        }
+    } else if (info->is_remote_neighbor) {
         if (info->remote_primary_cna_valid) {
             remote_cna = info->remote_primary_cna & 0x00ffffffU;
             qemu_log("ub route entry %s:%u remote neighbor=%s port=%u remote_cna=%#x\n",
@@ -939,7 +976,8 @@ void ub_program_route_table(UBDevice *dev)
     port_num = MAX(dev->port.port_num, 1);
     entry_capacity = (UB_CFG_SLICE_SIZE - sizeof(*route_table)) /
                      sizeof(route_table->entry[0]);
-    entry_num = MIN(port_num * 2 + 1, entry_capacity);
+    entry_num = MIN(port_num * (dev->independent_port_cna ? 3 : 2) + 1,
+                    entry_capacity);
 
     route_table->header.slice_version = UB_SLICE_VERSION;
     route_table->header.slice_used_size = sizeof(*route_table) / DWORD_SIZE + entry_num;
@@ -952,14 +990,20 @@ void ub_program_route_table(UBDevice *dev)
     for (i = 0; i < dev->port.port_num; i++) {
         uint32_t local_entry_idx = 1 + i * 2;
         uint32_t remote_entry_idx = local_entry_idx + 1;
+        uint32_t alias_idx = 1 + port_num * 2 + i;
+        uint32_t port_cna = dev->independent_port_cna ? ub_get_port_cna(dev, i) :
+                            dev->cna & 0x00ffffffU;
 
         if (local_entry_idx >= entry_num) {
             break;
         }
         route_table->entry[local_entry_idx] =
-            ((i & 0xffU) << 24) | (dev->cna & 0x00ffffffU);
+            ((i & 0xffU) << 24) | port_cna;
         if (remote_entry_idx < entry_num) {
-            route_table->entry[remote_entry_idx] = ub_route_entry_for_port(dev, i);
+            route_table->entry[remote_entry_idx] = ub_route_entry_for_port(dev, i, false);
+        }
+        if (alias_idx < entry_num) {
+            route_table->entry[alias_idx] = ub_route_entry_for_port(dev, i, true);
         }
     }
 
@@ -1570,6 +1614,7 @@ UBDevice *ub_find_device_by_guid(UbGuid *guid)
 static void ub_config_set_port_basic(NeighborInfo *info, UBDevice *dev)
 {
     uint32_t port_idx = info->local_port_idx;
+    uint32_t cna = dev->independent_port_cna ? ub_get_port_cna(dev, port_idx) : dev->cna;
     uint64_t emulated_offset;
     ConfigPortBasic *port_basic = NULL;
     ConfigPortBasic *port_basic_wmask = NULL;
@@ -1593,7 +1638,7 @@ static void ub_config_set_port_basic(NeighborInfo *info, UBDevice *dev)
     /* neighbor port info */
     port_basic->neighbor_port_info.neighbor_port_idx = info->neighbor_port_idx & UINT16_MASK;
     port_basic->neighbor_port_info.neighbot_port_guid = info->neighbor_dev->guid;
-    port_basic->port_cna = dev->cna & 0x00ffffffU;
+    port_basic->port_cna = cna & 0x00ffffffU;
     port_basic->port_reset = 0;
     port_basic_raw[UB_PORT_PHYSICAL_PORT_LINK_STATUS] = 0x1;
 
@@ -1615,6 +1660,7 @@ static void ub_config_set_port_basic_remote(const NeighborInfo *info,
                                             UBDevice *dev)
 {
     uint32_t port_idx = info->local_port_idx;
+    uint32_t cna = dev->independent_port_cna ? ub_get_port_cna(dev, port_idx) : dev->cna;
     uint64_t emulated_offset;
     ConfigPortBasic *port_basic = NULL;
     ConfigPortBasic *port_basic_wmask = NULL;
@@ -1640,7 +1686,7 @@ static void ub_config_set_port_basic_remote(const NeighborInfo *info,
     if (neighbor_guid) {
         port_basic->neighbor_port_info.neighbot_port_guid = *neighbor_guid;
     }
-    port_basic->port_cna = dev->cna & 0x00ffffffU;
+    port_basic->port_cna = cna & 0x00ffffffU;
     port_basic->port_reset = 0;
     port_basic_raw[UB_PORT_PHYSICAL_PORT_LINK_STATUS] = 0x1;
 
@@ -1658,6 +1704,7 @@ static void ub_config_set_port_basic_remote(const NeighborInfo *info,
 
 static void ub_config_clear_port_basic(UBDevice *dev, uint32_t port_idx)
 {
+    uint32_t cna = dev->independent_port_cna ? ub_get_port_cna(dev, port_idx) : 0;
     uint64_t emulated_offset;
     ConfigPortBasic *port_basic = NULL;
     ConfigPortBasic *port_basic_wmask = NULL;
@@ -1679,6 +1726,7 @@ static void ub_config_clear_port_basic(UBDevice *dev, uint32_t port_idx)
     port_basic->header.slice_used_size = UB_PORT_BASIC_SLICE_USED_SIZE;
     port_basic->port_info.port_type = 0;
     port_basic->port_info.port_idx = port_idx & UINT16_MASK;
+    port_basic->port_cna = cna;
     port_basic->port_reset = 0;
     port_basic_raw[UB_PORT_PHYSICAL_PORT_LINK_STATUS] = 0x0;
 

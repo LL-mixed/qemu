@@ -231,6 +231,8 @@ static void ub_link_published_state_save(UBLinkState *s)
     g_key_file_set_uint64(keyfile, "endpoint", "port_idx", local->port_idx);
     g_key_file_set_string(keyfile, "endpoint", "guid", guid_str);
     g_key_file_set_uint64(keyfile, "endpoint", "primary_cna", local_dev->cna);
+    g_key_file_set_uint64(keyfile, "endpoint", "port_cna",
+                          ub_get_port_cna(local_dev, local->port_idx));
 
     g_autofree char *data = g_key_file_to_data(keyfile, NULL, NULL);
     g_file_set_contents(path, data, -1, NULL);

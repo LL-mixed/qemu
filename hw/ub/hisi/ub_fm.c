@@ -383,9 +383,13 @@ static bool ub_fm_configure_remote_links(void)
                                            remote->port_idx, NULL) == 0) {
 
             /* SYNC REMOTE CNA: Crucial for data plane addressing */
+            NeighborInfo *ni = &local_dev->port.neighbors[local->port_idx];
             uint64_t remote_cna = g_key_file_get_uint64(keyfile, "endpoint", "primary_cna", NULL);
+            uint64_t port_cna =
+                g_key_file_get_uint64(keyfile, "endpoint", "port_cna", NULL);
+
+            ni->remote_port_cna = port_cna <= 0x00ffffffU ? port_cna : 0;
             if (remote_cna) {
-                NeighborInfo *ni = &local_dev->port.neighbors[local->port_idx];
                 ni->remote_primary_cna = (uint32_t)remote_cna;
                 ni->remote_primary_cna_valid = true;
                 ni->remote_node_ip_suffix =
@@ -1188,7 +1192,104 @@ int ub_fm_set_snapshot_topology_source(const char *name,
     return ub_fm_refresh_topology(errp);
 }
 
-int ub_fm_load_topology_snapshot_from_file(const char *path, Error **errp)
+typedef struct UBFMPortCnaPlan {
+    UBDevice *device;
+    uint16_t primary;
+    uint16_t ports[UB_DEV_MAX_NUM_OF_PORT];
+    unsigned int port_count;
+} UBFMPortCnaPlan;
+
+static bool ub_fm_claim_cna(GHashTable *claimed, const char *text, uint16_t *cna)
+{
+    char *end;
+    uint64_t value;
+
+    if (!text || !g_ascii_isdigit(*text)) {
+        return false;
+    }
+    errno = 0;
+    value = g_ascii_strtoull(text, &end, 0);
+    if (errno || *end || !value || value > UINT16_MAX ||
+        !g_hash_table_add(claimed, GUINT_TO_POINTER((unsigned int)value))) {
+        return false;
+    }
+    *cna = value;
+    return true;
+}
+
+static bool ub_fm_apply_port_cnas(GKeyFile *keyfile, Error **errp)
+{
+    g_autoptr(GHashTable) claimed = g_hash_table_new(g_direct_hash, g_direct_equal);
+    g_autoptr(GHashTable) devices = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                          g_free, NULL);
+    g_autoptr(GArray) local = g_array_new(false, false, sizeof(UBFMPortCnaPlan));
+    g_auto(GStrv) groups = g_key_file_get_groups(keyfile, NULL);
+
+    for (gsize i = 0; groups[i]; i++) {
+        const char *group = groups[i];
+        UBFMPortCnaPlan plan = { 0 };
+
+        if (!g_str_has_prefix(group, "node ")) {
+            continue;
+        }
+        g_autofree char *device_id =
+            g_key_file_get_string(keyfile, group, "device_id", NULL);
+        g_autofree char *primary =
+            g_key_file_get_string(keyfile, group, "primary_cna", NULL);
+        g_autofree char *ports =
+            g_key_file_get_string(keyfile, group, "port_cnas", NULL);
+
+        if (!device_id || !*device_id ||
+            !g_hash_table_add(devices, g_strdup(device_id)) ||
+            !ub_fm_claim_cna(claimed, primary, &plan.primary) || !ports) {
+            error_setg(errp, "ub_fm: %s requires a unique device_id and "
+                       "primary_cna plus a port_cnas list", group);
+            return false;
+        }
+        g_auto(GStrv) values = g_strsplit(ports, ",", -1);
+        plan.port_count = g_strv_length(values);
+        if (!plan.port_count || plan.port_count > UB_DEV_MAX_NUM_OF_PORT) {
+            error_setg(errp, "ub_fm: %s has an invalid number of port CNAs", group);
+            return false;
+        }
+        for (unsigned int p = 0; p < plan.port_count; p++) {
+            if (!ub_fm_claim_cna(claimed, g_strstrip(values[p]), &plan.ports[p])) {
+                error_setg(errp, "ub_fm: %s port %u has an invalid or duplicate CNA",
+                           group, p);
+                return false;
+            }
+        }
+        g_autofree char *local_id = ub_fm_resolve_device_id_for_local_node(device_id);
+        plan.device = ub_find_device_by_id(local_id);
+        if (plan.device) {
+            if (plan.device->port.port_num != plan.port_count) {
+                error_setg(errp, "ub_fm: %s declares %u port CNAs for a %u-port device",
+                           group, plan.port_count, plan.device->port.port_num);
+                return false;
+            }
+            g_array_append_val(local, plan);
+        }
+    }
+    if (!local->len) {
+        error_setg(errp, "ub_fm: independent Port CNA needs a plan for the local device");
+        return false;
+    }
+    for (guint i = 0; i < local->len; i++) {
+        UBFMPortCnaPlan *plan = &g_array_index(local, UBFMPortCnaPlan, i);
+        UBDevice *dev = plan->device;
+
+        dev->independent_port_cna = true;
+        ub_set_device_cna(dev, plan->primary);
+        for (unsigned int p = 0; p < plan->port_count; p++) {
+            ub_set_port_cna(dev, p, plan->ports[p]);
+        }
+    }
+    return true;
+}
+
+int ub_fm_load_topology_snapshot_from_file(const char *path,
+                                           bool independent_port_cna,
+                                           Error **errp)
 {
     g_autoptr(GKeyFile) keyfile = NULL;
     g_auto(GStrv) groups = NULL;
@@ -1207,6 +1308,9 @@ int ub_fm_load_topology_snapshot_from_file(const char *path, Error **errp)
         error_setg(errp, "ub_fm: failed to load topology file %s: %s",
                    path, gerr->message);
         g_error_free(gerr);
+        return -1;
+    }
+    if (independent_port_cna && !ub_fm_apply_port_cnas(keyfile, errp)) {
         return -1;
     }
 
@@ -1516,6 +1620,14 @@ int ub_fm_apply_declared_topology(Error **errp)
     return 0;
 }
 
+static bool ub_fm_neighbor_matches_cna(const NeighborInfo *neighbor, uint32_t cna)
+{
+    return cna && neighbor->is_remote_neighbor &&
+           ((neighbor->remote_primary_cna_valid &&
+             (neighbor->remote_primary_cna & 0x00ffffffU) == cna) ||
+            neighbor->remote_port_cna == cna);
+}
+
 int ub_fm_kick_by_cna(uint32_t dcna, Error **errp)
 {
     guint i;
@@ -1557,8 +1669,7 @@ int ub_fm_kick_by_cna(uint32_t dcna, Error **errp)
                 continue;
             }
             ni = &local->port.neighbors[port_idx];
-            if (ni->is_remote_neighbor && ni->remote_primary_cna_valid &&
-                ((ni->remote_primary_cna & 0x00ffffffU) == cna)) {
+            if (ub_fm_neighbor_matches_cna(ni, cna)) {
                 return ub_link_kick_remote(runtime, errp);
             }
         }
@@ -1633,8 +1744,7 @@ UBFMManagedLink *ub_fm_find_link_by_cna(uint32_t dcna)
                          i, e, ni->is_remote_neighbor, ni->remote_primary_cna_valid,
                          ni->remote_primary_cna);
             }
-            if (ni->is_remote_neighbor && ni->remote_primary_cna_valid &&
-                ((ni->remote_primary_cna & 0x00ffffffU) == cna)) {
+            if (ub_fm_neighbor_matches_cna(ni, cna)) {
                 if (trace) {
                     qemu_log("ub_fm_find_link_by_cna: hit neighbor remote cna on link[%u] ep[%d]\n",
                              i, e);
@@ -1699,8 +1809,9 @@ UBFMManagedLink *ub_fm_find_link_for_device_cna(UBDevice *local_dev,
                 !endpoint_desc_id_match) {
                 continue;
             }
-            if (peer_ep->device &&
-                ((peer_ep->device->cna & 0x00ffffffU) == cna)) {
+            if (peer_ep->device && cna &&
+                ((peer_ep->device->cna & 0x00ffffffU) == cna ||
+                 ub_get_port_cna(peer_ep->device, peer_ep->port_idx) == cna)) {
                 if (trace) {
                     qemu_log("ub_fm_find_link_for_device_cna: hit peer device local=%s dcna=%#x link[%u]\n",
                              local_dev->qdev.id ? local_dev->qdev.id : "<null>",
@@ -1712,8 +1823,7 @@ UBFMManagedLink *ub_fm_find_link_for_device_cna(UBDevice *local_dev,
                 continue;
             }
             ni = &local_dev->port.neighbors[local_ep->port_idx];
-            if (ni->is_remote_neighbor && ni->remote_primary_cna_valid &&
-                ((ni->remote_primary_cna & 0x00ffffffU) == cna)) {
+            if (ub_fm_neighbor_matches_cna(ni, cna)) {
                 if (trace) {
                     qemu_log("ub_fm_find_link_for_device_cna: hit neighbor local=%s dcna=%#x link[%u]\n",
                              local_dev->qdev.id ? local_dev->qdev.id : "<null>",

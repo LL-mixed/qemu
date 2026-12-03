@@ -30,7 +30,6 @@ static void enum_set_cna_config_space(uint8_t opcode, EnumCnaCfgReq *cna_cfg_req
     char guid_str[UB_DEV_GUID_STRING_LENGTH + 1] = {0};
     UBDevice *dev = ub_find_device_by_guid(guid);
     uint64_t emulated_offset;
-    ConfigPortBasic *port_basic = NULL;
     ConfigNetAddrInfo *net_addr_info = NULL;
 
     ub_device_get_str_from_guid(guid, guid_str, UB_DEV_GUID_STRING_LENGTH + 1);
@@ -48,7 +47,6 @@ static void enum_set_cna_config_space(uint8_t opcode, EnumCnaCfgReq *cna_cfg_req
 
     if (opcode == UB_ENUM_CNA_MGMT_PORT) {
         uint16_t port_idx = cna_cfg_req->port_idx;
-        uint64_t offset;
 
         if (port_idx >= dev->port.port_num) {
             qemu_log("unexpect port_idx(%u) > udev(%s) port_num(%u)\n",
@@ -56,10 +54,7 @@ static void enum_set_cna_config_space(uint8_t opcode, EnumCnaCfgReq *cna_cfg_req
             return;
         }
 
-        offset = UB_PORT_SLICE_START + port_idx * UB_PORT_SZ;
-        emulated_offset = ub_cfg_offset_to_emulated_offset(offset, true);
-        port_basic = (ConfigPortBasic *)(dev->config + emulated_offset);
-        port_basic->port_cna = cna_cfg_req->cna;
+        ub_set_port_cna(dev, port_idx, cna_cfg_req->cna);
         trace_enum_set_cna_config_space_port(guid_str, port_idx, cna_cfg_req->cna);
     } else if (opcode == UB_ENUM_CNA_MGMT_DEVICE) {
         emulated_offset = ub_cfg_offset_to_emulated_offset(UB_CFG0_BASIC_NA_INFO_START, true);
@@ -283,10 +278,15 @@ void handle_enum_cna_query_request(BusControllerState *s,
     net_addr_info = (ConfigNetAddrInfo *)(dev->config + emulated_offset);
     cna_req_rsp->cna = net_addr_info->primary_cna;
 
-    trace_handle_enum_cna_query_request_rsp(guid, cna_req_rsp->cna);
-
     cna_req_rsp->common.bits.opcode = UB_ENUM_CNA_MGMT_RSV0;
     cna_req_rsp->common.bits.status = 0;
+    if (cna_query_req->common.bits.opcode == UB_ENUM_CNA_MGMT_PORT) {
+        uint16_t port_idx = cna_query_req->port_idx;
+
+        cna_req_rsp->cna = ub_get_port_cna(dev, port_idx);
+        cna_req_rsp->common.bits.status = port_idx >= dev->port.port_num;
+    }
+    trace_handle_enum_cna_query_request_rsp(guid, cna_req_rsp->cna);
 
     /* set cqe val */
     memset(&cqe, 0, sizeof(cqe));

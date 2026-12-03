@@ -165,6 +165,13 @@ UBDevice *ub_find_device_by_cna(UBBus *bus, uint32_t dcna)
         if (ub_dev_get_cna(dev) == dcna) {
             return dev;
         }
+        if (dev->independent_port_cna && dcna) {
+            for (uint32_t port = 0; port < dev->port.port_num; port++) {
+                if (ub_get_port_cna(dev, port) == dcna) {
+                    return dev;
+                }
+            }
+        }
     }
 
     return NULL;

@@ -2063,10 +2063,14 @@ static void create_ub(VirtMachineState *vms)
 
         if (topology_file && topology_file[0]) {
             if (ub_fm_load_topology_snapshot_from_file(topology_file,
+                                                       vms->ub_independent_port_cna,
                                                        &local_err) < 0) {
                 error_report_err(local_err);
                 exit(1);
             }
+        } else if (vms->ub_independent_port_cna) {
+            error_report("ub-independent-port-cna requires UB_FM_TOPOLOGY_FILE");
+            exit(1);
         } else if (ub_fm_set_snapshot_topology_source("virt-single-node",
                                                       single_node_links,
                                                       ARRAY_SIZE(single_node_links),
@@ -4482,6 +4486,16 @@ static void virt_ub_set_cluster_mode(Object *obj, bool value, Error **errp)
     vms->ub_cluster_mode = value;
 }
 
+static bool virt_ub_get_independent_port_cna(Object *obj, Error **errp)
+{
+    return VIRT_MACHINE(obj)->ub_independent_port_cna;
+}
+
+static void virt_ub_set_independent_port_cna(Object *obj, bool value, Error **errp)
+{
+    VIRT_MACHINE(obj)->ub_independent_port_cna = value;
+}
+
 static bool virt_ub_get_fm_deployment_info(Object *obj, Error **errp)
 {
     VirtMachineState *vms = VIRT_MACHINE(obj);
@@ -4680,6 +4694,11 @@ static void virt_machine_class_init(ObjectClass *oc, void *data)
                                    virt_ub_set_cluster_mode);
     object_class_property_set_description(oc, "ub-cluster-mode",
                                           "Set on/off to enable/disable ub cluster mode");
+    object_class_property_add_bool(oc, "ub-independent-port-cna",
+                                   virt_ub_get_independent_port_cna,
+                                   virt_ub_set_independent_port_cna);
+    object_class_property_set_description(oc, "ub-independent-port-cna",
+                                          "Apply the independent CNA plan from the UB topology");
     object_class_property_add_bool(oc, "fm-deployment", virt_ub_get_fm_deployment_info,
                                    virt_ub_set_fm_deployment_info);
     object_class_property_set_description(oc, "fm-deployment",

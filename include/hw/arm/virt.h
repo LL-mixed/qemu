@@ -252,6 +252,7 @@ struct VirtMachineState {
     bool highmem_ub_ssd;
     bool ummu;
     bool ub_cluster_mode;
+    bool ub_independent_port_cna;
     bool fm_deployment;
     UBBus *ub_bus;
 #endif // CONFIG_UB
