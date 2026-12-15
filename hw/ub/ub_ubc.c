@@ -53,6 +53,38 @@
 #include "hw/ub/ubus_instance.h"
 #include "hw/ub/ub_pool_msg.h"
 #include "trace.h"
+#include "hw/ub/uflow_bounded_log.h"
+#include "hw/ub/uflow_managed_cache_control.h"
+#define qemu_log(...) UFLOW_BOUNDED_LOG(__VA_ARGS__)
+
+unsigned int uflow_log_users;
+static void uflow_managed_reset(BusControllerDev *ubc);
+
+static bool uflow_mw_active(BusControllerDev *ubc);
+static bool uflow_mw_cpu_read(GsvaRouteEntry *route, uint64_t offset,
+                              uint8_t *bytes, uint32_t length, MemTxResult *result);
+static bool uflow_mw_cpu_write(GsvaRouteEntry *route, uint64_t offset,
+                               const uint8_t *bytes, uint32_t length, MemTxResult *result);
+static bool uflow_mw_blocks_close(BusControllerDev *, const GsvaKeyV1 *);
+static int uflow_mw_event(BusControllerDev *, const GsvaKeyV1 *, bool);
+static int uflow_mw_fence(BusControllerDev *, const GsvaKeyV1 *);
+static bool uflow_mw_enabled_get(Object *, Error **);
+static void uflow_mw_enabled_set(Object *, bool, Error **);
+static char *uflow_mw_control_get(Object *, Error **);
+static void uflow_mw_control_set(Object *, const char *, Error **);
+static bool uflow_mw_publish_alias(BusControllerDev *, Error **);
+static void uflow_mw_finalize(BusControllerDev *);
+
+static bool uflow_mc_cpu_read(GsvaRouteEntry *route, uint64_t offset,
+    uint8_t *bytes, uint32_t length, MemTxResult *result);
+static bool uflow_mc_cpu_write_blocked(GsvaRouteEntry *route,
+    uint64_t offset, uint32_t length);
+static bool uflow_mc_enabled_get(Object *obj, Error **errp);
+static void uflow_mc_enabled_set(Object *obj, bool value, Error **errp);
+static char *uflow_mc_control_get(Object *obj, Error **errp);
+static void uflow_mc_control_set(Object *obj, const char *wire, Error **errp);
+static bool uflow_mc_publish_alias(BusControllerDev *ubc, Error **errp);
+static void uflow_mc_finalize(BusControllerDev *ubc);
 
 void tlb_flush_all_cpus_synced(CPUState *src_cpu);
 
@@ -1483,6 +1515,13 @@ static MemTxResult sim_dec_gsva_cpu_window_read(void *opaque, hwaddr addr,
         return MEMTX_ACCESS_ERROR;
     }
 
+    if (uflow_mw_cpu_read(route, addr, buf, size, &ret) ||
+        uflow_mc_cpu_read(route, addr, buf, size, &ret)) {
+        if (ret != MEMTX_OK) {
+            return ret;
+        }
+        goto decode_value;
+    }
     remote_uba = route->remote_uba + addr;
     ret = ubc_sim_dec_remote_io(g_sim_decoder->bcs->ubc_dev, remote_uba,
                                 route->backing_token_id ?
@@ -1501,6 +1540,7 @@ static MemTxResult sim_dec_gsva_cpu_window_read(void *opaque, hwaddr addr,
         return ret;
     }
 
+decode_value:
     switch (size) {
     case 1: *value = buf[0]; break;
     case 2: *value = lduw_le_p(buf); break;
@@ -1540,6 +1580,9 @@ static MemTxResult sim_dec_gsva_cpu_window_write(void *opaque, hwaddr addr,
         return MEMTX_ACCESS_ERROR;
     }
 
+    if (uflow_mc_cpu_write_blocked(route, addr, size)) {
+        return MEMTX_ACCESS_ERROR;
+    }
     switch (size) {
     case 1: buf[0] = (uint8_t)value; break;
     case 2: stw_le_p(buf, (uint16_t)value); break;
@@ -1548,6 +1591,9 @@ static MemTxResult sim_dec_gsva_cpu_window_write(void *opaque, hwaddr addr,
     default: return MEMTX_DECODE_ERROR;
     }
 
+    if (uflow_mw_cpu_write(route, addr, buf, size, &ret)) {
+        return ret;
+    }
     remote_uba = route->remote_uba + addr;
     if (route->backing_token_id) {
         ret = ubc_sim_dec_remote_io(g_sim_decoder->bcs->ubc_dev, remote_uba,
@@ -2481,7 +2527,7 @@ static MemTxResult ubc_dma_read_ex(BusControllerDev *ubc_dev, dma_addr_t iova,
                                    uint32_t tid)
 {
     AddressSpace *as = ubc_dma_as(ubc_dev);
-    dma_addr_t alias;
+    dma_addr_t alias = 0;
     bool is_kva = ubc_is_kernel_linear_va(iova);
     bool try_ptw = is_kva || (iova >= 0xFFFF000000000000ULL);
     bool has_alias = ubc_dma_alias_addr(iova, &alias);
@@ -6775,6 +6821,7 @@ static void ub_bus_controller_dev_reset(DeviceState *device)
     bool obmm_async_reset = false;
 
     linqu_uapi_bridge_join_and_free(ubc_dev);
+    uflow_managed_reset(ubc_dev);
     qemu_log("GSVA_HOME_RESET closed=%" PRIu64 "\n",
              gsva_home_reset(&ubc_dev->gsva_home));
     ubc_void_pending_responses_cleanup(ubc_dev);
@@ -8133,6 +8180,19 @@ static void ubc_deliver_sim_dec_read_resp(BusControllerDev *ubc_dev,
         return;
     }
 
+    if (ubc_dev->gsva_strict_io_depth &&
+        (hdr->rsvd || hdr->status ||
+         hdr->data_len != ubc_dev->sim_dec_sync_read.expect_len ||
+         data_len != ubc_dev->sim_dec_sync_read.expect_len || !data)) {
+        qemu_log("GSVA_IO: strict response rejected status=%u declared=%u wire=%u expected=%u reserved=%u\n",
+            hdr->status, hdr->data_len, data_len,
+            ubc_dev->sim_dec_sync_read.expect_len, hdr->rsvd);
+        ubc_dev->sim_dec_sync_read.actual_len = 0;
+        ubc_dev->sim_dec_sync_read.status = hdr->status ? -EIO : -EPROTO;
+        ubc_dev->sim_dec_sync_read.pending = false;
+        ubc_dev->sim_dec_sync_read.peer_cna = 0;
+        return;
+    }
     copy_len = MIN(hdr->data_len, ubc_dev->sim_dec_sync_read.expect_len);
     copy_len = MIN(copy_len, data_len);
     if (ubc_trace_data_path_enabled()) {
@@ -11913,6 +11973,12 @@ static void ub_bus_controller_dev_realize(UBDevice *dev, Error **errp)
         }
     }
 
+    if (!uflow_mc_publish_alias(ubc->ubc_dev, errp)) {
+        return;
+    }
+    if (!uflow_mw_publish_alias(ubc->ubc_dev, errp)) {
+        return;
+    }
     /* Finally, publish the full device snapshot */
     ub_publish_device_snapshot(dev, errp);
 }
@@ -11951,6 +12017,14 @@ static void ub_bus_controller_dev_class_init(ObjectClass *class, void *data)
     UBDeviceClass *uc = UB_DEVICE_CLASS(class);
 
     device_class_set_props(dc, ub_bus_controller_dev_properties);
+    object_class_property_add_bool(class, "uflow-managed-cache-v1",
+        uflow_mc_enabled_get, uflow_mc_enabled_set);
+    object_class_property_add_str(class, "uflow-managed-cache-control-v1",
+        uflow_mc_control_get, uflow_mc_control_set);
+    object_class_property_add_bool(class, "uflow-managed-write-v1",
+        uflow_mw_enabled_get, uflow_mw_enabled_set);
+    object_class_property_add_str(class, "uflow-managed-write-control-v1",
+        uflow_mw_control_get, uflow_mw_control_set);
     uc->realize = ub_bus_controller_dev_realize;
     dc->reset = ub_bus_controller_dev_reset;
     dc->vmsd = &vmstate_ub_bus_controller_dev;
@@ -11981,6 +12055,8 @@ static void ub_bus_controller_dev_finalize(Object *object)
     }
     linqu_ub_gm_registry_free(ubc_dev->linqu_uapi_ub_gm_registry);
     ubc_dev->linqu_uapi_ub_gm_registry = NULL;
+    uflow_mw_finalize(ubc_dev);
+    uflow_mc_finalize(ubc_dev);
     gsva_home_destroy(&ubc_dev->gsva_home);
     if (ubc_dev->remote_memory_model_timer) {
         timer_free(ubc_dev->remote_memory_model_timer);
@@ -14435,6 +14511,26 @@ static void gsva_tables_init(void)
     }
 }
 
+#include "uflow_managed_cache.inc"
+#include "uflow_managed_write.inc"
+
+static void uflow_managed_reset(BusControllerDev *ubc)
+{
+    UFlowMcState *r = ubc->uflow_mc;
+    UFlowMwState *w = ubc->uflow_mw;
+
+    /* A reset cannot prove that a pending write reached its home. */
+    if (r) {
+        r->cache.revoking = true;
+        uflow_mc_invalidate(&r->cache);
+        g_clear_pointer(&r->reply, g_free);
+    }
+    if (w) {
+        uflow_mw_invalidate(&w->write, true);
+        g_clear_pointer(&w->reply, g_free);
+    }
+}
+
 static int sim_dec_register_obmm_gsva_route(
     const SimDecObmmBootstrapRecord *record)
 {
@@ -14793,7 +14889,9 @@ int gsva_arm_mmu_translate_full(uint64_t va, bool is_write,
 
     if (!identity_route || route->local_va == 0 || route->local_pa == 0 ||
         page_va < route->local_va ||
-        page_va >= route->local_va + route->key.size) {
+        route->key.size > UINT64_MAX - route->local_va ||
+        page_va - route->local_va >= route->key.size ||
+        route->key.size - (page_va - route->local_va) < SIM_DEC_PAGE_SIZE) {
         qemu_log("GSVA_MMU: unsupported route va=%#" PRIx64
                  " local_va=%#" PRIx64 " home_va=%#" PRIx64
                  " remote_uba=%#" PRIx64 " source=%" PRIu32
@@ -14804,7 +14902,7 @@ int gsva_arm_mmu_translate_full(uint64_t va, bool is_write,
     }
 
     offset = page_va - route->local_va;
-    *local_pa = route->local_pa + offset;
+    *local_pa = 0;
     *page_size = SIM_DEC_PAGE_SIZE;
     if (g_sim_decoder && g_sim_decoder->bcs && g_sim_decoder->bcs->ubc_dev) {
         requester_cna = g_sim_decoder->bcs->ubc_dev->parent.cna;
@@ -14864,6 +14962,29 @@ int gsva_arm_mmu_translate_full(uint64_t va, bool is_write,
                  " state=%s\n",
                  va, gsva_coh_state_name(coh_obj->state));
         return GSVA_ERR_COH_PENDING;
+    }
+
+    if (route->direct_home_backing) {
+        BusControllerDev *ubc = g_sim_decoder && g_sim_decoder->bcs ?
+            g_sim_decoder->bcs->ubc_dev : NULL;
+
+        if (!ubc || route->home_cna != ubc->parent.cna ||
+            !route->backing_token_id ||
+            ummu_dma_s1_translate_page(ubc->ummu, &ubc->parent,
+                                      route->backing_token_id, page_va,
+                                      local_pa) != 0) {
+            qemu_log("GSVA_MMU: managed home S1 translation failed"
+                     " va=%#" PRIx64 " backing_tid=%u\n",
+                     page_va, route->backing_token_id);
+            return GSVA_ERR_ROUTE_MISSING;
+        }
+    } else {
+        /* Remote cache/legacy routes retain their contiguous local window. */
+        if (offset > UINT64_MAX - route->local_pa ||
+            route->local_pa + offset > UINT64_MAX - (SIM_DEC_PAGE_SIZE - 1)) {
+            return GSVA_ERR_ROUTE_MISSING;
+        }
+        *local_pa = route->local_pa + offset;
     }
 
     /* TLB stale detection */
@@ -15135,6 +15256,10 @@ static int sim_dec_handle_gsva_unmap(const SimDecGsvaUnmapReq *req,
             break;
         }
     }
+    if (route && ubc_uflow_managed_blocks_close(ubc, &route->key)) {
+        resp->error = GSVA_ERR_COH_PENDING;
+        return -1;
+    }
     if (req->version == 2) {
         /* V2 releases one managed import view. Object retirement remains
          * an explicit event and must retain its epoch tombstone. */
@@ -15301,6 +15426,8 @@ int ubc_gsva_quarantine_local_holder(BusControllerDev *ubc,
                GSVA_ERR_STALE_EPOCH : GSVA_ERR_KEY_MISMATCH;
     }
     route->state = GSVA_ROUTE_STALE;
+    /* Both remote retire and local revoke reach this point after identity checks. */
+    ubc_uflow_managed_invalidate(ubc, key, true);
     gsva_tlb_stable_flush_key(key, "remote_retire_quarantine");
     if (route->address_profile != GSVA_ADDRESS_PROFILE_STRICT_GSVA ||
         !route->backing_token_id || !route->cpu_window_initialized ||
@@ -15326,7 +15453,8 @@ int ubc_gsva_drain_local_holder(BusControllerDev *ubc,
     if (!route) {
         return GSVA_OK; /* Exact tombstone validated by quarantine. */
     }
-    if (ubc->gsva_strict_io_depth || ubc->gsva_unmap_in_progress) {
+    if (ubc->gsva_strict_io_depth || ubc->gsva_unmap_in_progress ||
+        ubc_uflow_managed_blocks_close(ubc, key)) {
         return GSVA_ERR_COH_PENDING;
     }
 
@@ -15488,7 +15616,10 @@ int ubc_handle_sim_dec_message(const uint8_t *data, uint32_t len,
             break;
         }
         request = (const GsvaHomeRequest *)(data + sizeof(*hdr));
-        error = gsva_home_update(&ubc->gsva_home, ubc->parent.cna, request);
+        error = request->operation == GSVA_HOME_REVOKE &&
+            ubc_uflow_managed_blocks_close(ubc, &request->identity.key) ?
+            GSVA_ERR_COH_PENDING :
+            gsva_home_update(&ubc->gsva_home, ubc->parent.cna, request);
         if (error == GSVA_OK && request->operation == GSVA_HOME_REVOKE) {
             int route_error = ubc_gsva_complete_home_retire(
                 ubc, &request->identity.key);
@@ -15787,6 +15918,11 @@ int ubc_handle_sim_dec_message(const uint8_t *data, uint32_t len,
             break;
         case 3: /* Retire */
         {
+            if (g_sim_decoder && g_sim_decoder->bcs &&
+                ubc_uflow_managed_blocks_close(g_sim_decoder->bcs->ubc_dev, ev_key)) {
+                ev_rc = GSVA_ERR_COH_PENDING;
+                break;
+            }
             GsvaRouteEntry *route =
                 gsva_route_lookup_base(&g_gsva_routes, ev_key);
             if (!route) {
@@ -15844,6 +15980,10 @@ int ubc_handle_sim_dec_message(const uint8_t *data, uint32_t len,
                                     token_id /* reuse as seq */);
             break;
         case 6: /* TokenChange */
+            if (g_sim_decoder && g_sim_decoder->bcs) {
+                ubc_uflow_managed_invalidate(g_sim_decoder->bcs->ubc_dev,
+                                              ev_key, true);
+            }
             ev_rc = gsva_route_rotate_token(&g_gsva_routes, ev_key,
                                             token_id, token_value);
             if (ev_rc == GSVA_OK) {
@@ -15863,6 +16003,11 @@ int ubc_handle_sim_dec_message(const uint8_t *data, uint32_t len,
             }
             break;
         case 7: /* Fence */
+            if (uflow_mw_fence(g_sim_decoder && g_sim_decoder->bcs ?
+                g_sim_decoder->bcs->ubc_dev : NULL, ev_key) != GSVA_OK) {
+                ev_rc = GSVA_ERR_COH_PENDING;
+                break;
+            }
             ev_rc = gsva_coh_fence_tx(&g_gsva_coh,
                                       g_sim_decoder &&
                                       g_sim_decoder->bcs ?
@@ -15880,6 +16025,11 @@ int ubc_handle_sim_dec_message(const uint8_t *data, uint32_t len,
             break;
         }
 
+        if (ev_rc == GSVA_OK && (sub_op == 1 || sub_op == 7) &&
+            g_sim_decoder && g_sim_decoder->bcs) {
+            ev_rc = ubc_uflow_managed_invalidate(g_sim_decoder->bcs->ubc_dev,
+                                                 ev_key, false);
+        }
         if (ev_rc == GSVA_ERR_COH_TIMEOUT) {
             gsva_tlb_stable_flush_key(ev_key, "coh_timeout");
         }

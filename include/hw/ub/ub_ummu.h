@@ -169,6 +169,10 @@ struct UMMUState {
 
 void ummu_print_stats(UMMUState *s, const char *prefix);
 
+/* Resolve a 4 KiB aligned GSVA home page using the export's backing TID. */
+int ummu_dma_s1_translate_page(UMMUState *ummu, UBDevice *udev, uint32_t tid,
+                               uint64_t iova, uint64_t *physical_page);
+
 struct UMMUBaseClass {
     /* <private> */
     SysBusDeviceClass parent_class;

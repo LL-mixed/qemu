@@ -270,6 +270,9 @@ typedef struct BusControllerDev {
     uint32_t gsva_strict_io_depth;
     GsvaHomeTable gsva_home;
     bool gsva_unmap_in_progress;
+    /* Optional GSVA grant state, allocated only for opted-in controllers. */
+    struct UFlowMcState *uflow_mc;
+    struct UFlowMwState *uflow_mw;
 
     /* OBMM coherence synchronous wait (same pattern as sim_dec_sync_read) */
     struct {

@@ -2324,20 +2324,14 @@ static int ummu_decode_tcte(UMMUState *ummu, UMMUTransCfg *cfg,
 }
 
 static int ummu_tect_parse_sparse_table(UMMUDevice *ummu_dev, UMMUTransCfg *cfg,
-                                        uint32_t dest_eid, UMMUEventInfo *event)
+                                        uint32_t dest_eid, UMMUEventInfo *event,
+                                        uint32_t tid)
 {
     UMMUState *ummu = ummu_dev->ummu;
     int ret;
     TECTE tecte;
     TCTE tcte;
     uint32_t tecte_tag;
-    uint32_t tid;
-
-    if (g_dma_tid_override_valid) {
-        tid = g_dma_tid_override;
-    } else {
-        tid = ub_dev_get_token_id(ummu_dev->udev);
-    }
 
     tecte_tag = ummu_get_tecte_tag_by_dest_eid(ummu, dest_eid);
     if (tecte_tag == UINT32_MAX) {
@@ -2390,7 +2384,8 @@ failed:
      return -EINVAL;
 }
 
-static int ummu_decode_config(UMMUDevice *ummu_dev, UMMUTransCfg *cfg, UMMUEventInfo *event)
+static int ummu_decode_config_tid(UMMUDevice *ummu_dev, UMMUTransCfg *cfg,
+                                  UMMUEventInfo *event, uint32_t tid)
 {
     UMMUState *ummu = ummu_dev->ummu;
     uint32_t dest_eid = ub_dev_get_ueid(ummu_dev->udev);
@@ -2416,7 +2411,7 @@ static int ummu_decode_config(UMMUDevice *ummu_dev, UMMUTransCfg *cfg, UMMUEvent
             return -EAGAIN;
         }
 
-        return ummu_tect_parse_sparse_table(ummu_dev, cfg, dest_eid, event);
+        return ummu_tect_parse_sparse_table(ummu_dev, cfg, dest_eid, event, tid);
     }
 
     /* Fallback/Linear mode info */
@@ -2425,6 +2420,15 @@ static int ummu_decode_config(UMMUDevice *ummu_dev, UMMUTransCfg *cfg, UMMUEvent
 
     qemu_log("current not support process linear table.\n");
     return -1;
+}
+
+static int ummu_decode_config(UMMUDevice *ummu_dev, UMMUTransCfg *cfg,
+                              UMMUEventInfo *event)
+{
+    uint32_t tid = g_dma_tid_override_valid ? g_dma_tid_override :
+                   ub_dev_get_token_id(ummu_dev->udev);
+
+    return ummu_decode_config_tid(ummu_dev, cfg, event, tid);
 }
 
 static UMMUTransCfg *ummu_get_config(UMMUDevice *ummu_dev, UMMUEventInfo *event)
@@ -2551,6 +2555,57 @@ error:
 static void ummu_ptw(UMMUTransCfg *cfg, dma_addr_t iova, IOMMUTLBEntry *entry, UMMUPTWEventInfo *ptw_info)
 {
     ummu_ptw_64_s1(cfg, iova, entry, ptw_info);
+}
+
+/* Managed GSVA CPU mappings must follow the export's S1 page table.
+ * Never treat the first physical page as a contiguous allocation, or use the
+ * permissive early-boot DMA alias. Decode the explicit backing TID locally:
+ * CPU translation must not mutate the shared per-DMA override state or use an
+ * IOTLB entry whose key does not include this TID.
+ */
+int ummu_dma_s1_translate_page(UMMUState *ummu, UBDevice *udev, uint32_t tid,
+                               uint64_t iova, uint64_t *physical_page)
+{
+    UMMUDevice *dev;
+    UMMUTransCfg cfg = { 0 };
+    UMMUEventInfo event = { .type = EVT_NONE };
+    UMMUPTWEventInfo ptw = { .type = UMMU_PTW_ERR_NONE };
+    IOMMUTLBEntry entry = {
+        .target_as = &address_space_memory,
+        .perm = IOMMU_RW,
+    };
+    int ret;
+
+    if (!physical_page) {
+        return -EINVAL;
+    }
+    *physical_page = 0;
+    if (!ummu || !udev || !ummu->ummu_devs || !tid || tid == UINT32_MAX ||
+        (iova & 0xfff)) {
+        return -EINVAL;
+    }
+    dev = g_hash_table_lookup(ummu->ummu_devs, udev);
+    if (!dev || dev->ummu != ummu || dev->udev != udev) {
+        return -ENODEV;
+    }
+    ret = ummu_decode_config_tid(dev, &cfg, &event, tid);
+    if (ret) {
+        return ret;
+    }
+    if (cfg.st_mode != TECTE_ST_MODE_S1) {
+        return -EACCES;
+    }
+    ummu_ptw(&cfg, iova, &entry, &ptw);
+    if (ptw.type != UMMU_PTW_ERR_NONE ||
+        entry.target_as != &address_space_memory ||
+        entry.addr_mask < 0xfff || entry.addr_mask == UINT64_MAX ||
+        (entry.addr_mask & (entry.addr_mask + 1)) ||
+        (iova & ~entry.addr_mask) != entry.iova ||
+        (entry.translated_addr & entry.addr_mask)) {
+        return -EFAULT;
+    }
+    *physical_page = entry.translated_addr | (iova & entry.addr_mask);
+    return 0;
 }
 
 /* Forward declarations for UMMU IOTLB (defined below) */

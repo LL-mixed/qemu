@@ -5,6 +5,12 @@
 #include "hw/ub/gsva_coherence.h"
 #include "hw/ub/gsva_token_rotation.h"
 #include "hw/ub/ub_ubc.h"
+#include "hw/ub/uflow_bounded_log.h"
+#include "hw/ub/uflow_managed_cache_control.h"
+
+unsigned int uflow_log_users;
+static unsigned invalidations;
+static int invalidate_result;
 
 static uint64_t now_ms = 100;
 static unsigned sends;
@@ -24,6 +30,16 @@ static const GsvaKeyV1 key = {
 static BusControllerDev ubc;
 static GsvaCohTable table;
 
+int ubc_uflow_managed_invalidate(BusControllerDev *dev,
+                                const GsvaKeyV1 *invalidated, bool revoke)
+{
+    g_assert_true(dev == &ubc);
+    g_assert_cmpmem(invalidated, sizeof(*invalidated), &key, sizeof(key));
+    g_assert_false(revoke);
+    invalidations++;
+    return invalidate_result;
+}
+
 int64_t qemu_clock_get_ns(QEMUClockType type)
 {
     return now_ms * 1000000;
@@ -37,6 +53,12 @@ int obmm_coh_send_ub_link_msg(BusControllerDev *ubc, uint32_t dcna,
     g_assert_cmpuint(msg->target_cna, ==, dcna);
     if (msg->op == GSVA_COH_MSG_RETIRE) {
         sends++;
+    } else if (msg->op == GSVA_COH_MSG_INVALIDATE_ACK ||
+               msg->op == GSVA_COH_MSG_FENCE_ACK ||
+               msg->op == GSVA_COH_MSG_DOWNGRADE_ACK) {
+        g_assert_cmpuint(invalidations, ==, receipt_sends + 1);
+        g_assert_cmpint((int32_t)msg->error, ==, invalidate_result);
+        receipt_sends++;
     } else {
         g_assert_cmpuint(msg->op, ==, GSVA_COH_MSG_RETIRE_ACK);
         receipt_sends++;
@@ -366,10 +388,33 @@ static void test_receiver_withholds_unsafe_receipt(void)
     gsva_coh_table_destroy(&table);
 }
 
+static void test_invalidate_before_ack(void)
+{
+    GsvaCohMsgV1 msg = retire_request();
+    const uint32_t ops[] = {
+        GSVA_COH_MSG_INVALIDATE, GSVA_COH_MSG_DOWNGRADE, GSVA_COH_MSG_FENCE,
+    };
+
+    start_receiver();
+    invalidations = 0;
+    for (unsigned busy = 0; busy <= 1; busy++) {
+        invalidate_result = busy ? GSVA_ERR_COH_PENDING : GSVA_OK;
+        for (size_t i = 0; i < G_N_ELEMENTS(ops); i++) {
+            msg.op = ops[i];
+            msg.seq++;
+            gsva_coh_dispatch_rx(&ubc, UBC_MSG_SUB_GSVA_COH, &msg, sizeof(msg));
+            g_assert_cmpuint(receipt_sends, ==, busy * G_N_ELEMENTS(ops) + i + 1);
+        }
+    }
+    invalidate_result = GSVA_OK;
+    gsva_coh_table_destroy(&table);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/gsva-retire/exact-receipts", test_exact_receipts);
+    g_test_add_func("/gsva-retire/invalidate-before-ack", test_invalidate_before_ack);
     g_test_add_func("/gsva-retire/home-finalize-fail-closed",
                     test_home_finalize_failure_is_fail_closed);
     g_test_add_func("/gsva-retire/missing-receipts", test_missing_receipts);

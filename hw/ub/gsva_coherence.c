@@ -12,6 +12,9 @@
 #include "hw/ub/ub_ubc.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "hw/ub/uflow_bounded_log.h"
+#include "hw/ub/uflow_managed_cache_control.h"
+#define qemu_log(...) UFLOW_BOUNDED_LOG(__VA_ARGS__)
 
 static GsvaCohTable *g_gsva_coh_default_table;
 static GsvaRouteTable *g_gsva_route_default_table;
@@ -1304,11 +1307,12 @@ static void gsva_coh_send_ack(BusControllerDev *ubc_dev,
 
 void gsva_coh_handle_rx_inv(BusControllerDev *ubc_dev, const GsvaCohMsgV1 *msg)
 {
+    int rc = ubc_uflow_managed_invalidate(ubc_dev, &msg->key, false);
+
     qemu_log("GSVA_COH: rx INV from cna=%" PRIu32 " segment_id=%#" PRIx64
              " seq=%" PRIu64 "\n", msg->source_cna,
              msg->key.segment_id, msg->seq);
-    /* Drop local GSVA state for the range — V1 sim: log and ACK */
-    gsva_coh_send_ack(ubc_dev, msg, UBC_MSG_SUB_GSVA_COH, GSVA_OK);
+    gsva_coh_send_ack(ubc_dev, msg, UBC_MSG_SUB_GSVA_COH, rc);
 }
 
 static int gsva_coh_receive_ack(BusControllerDev *ubc_dev,
@@ -1352,6 +1356,12 @@ void gsva_coh_handle_rx_inv_ack(BusControllerDev *ubc_dev, const GsvaCohMsgV1 *m
 void gsva_coh_handle_rx_downgrade(BusControllerDev *ubc_dev, const GsvaCohMsgV1 *msg)
 {
     GsvaCohObject *obj = NULL;
+    int rc = ubc_uflow_managed_invalidate(ubc_dev, &msg->key, false);
+
+    if (rc != GSVA_OK) {
+        gsva_coh_send_ack(ubc_dev, msg, UBC_MSG_SUB_GSVA_COH, rc);
+        return;
+    }
 
     qemu_log("GSVA_COH: rx DOWNGRADE from cna=%" PRIu32 " segment_id=%#" PRIx64
              " seq=%" PRIu64 "\n", msg->source_cna,
@@ -1414,10 +1424,12 @@ void gsva_coh_handle_rx_wb_ack(BusControllerDev *ubc_dev, const GsvaCohMsgV1 *ms
 
 void gsva_coh_handle_rx_fence(BusControllerDev *ubc_dev, const GsvaCohMsgV1 *msg)
 {
+    int rc = ubc_uflow_managed_invalidate(ubc_dev, &msg->key, false);
+
     qemu_log("GSVA_COH: rx FENCE from cna=%" PRIu32 " segment_id=%#" PRIx64
              " seq=%" PRIu64 "\n", msg->source_cna,
              msg->key.segment_id, msg->seq);
-    gsva_coh_send_ack(ubc_dev, msg, UBC_MSG_SUB_GSVA_COH, GSVA_OK);
+    gsva_coh_send_ack(ubc_dev, msg, UBC_MSG_SUB_GSVA_COH, rc);
 }
 
 void gsva_coh_handle_rx_fence_ack(BusControllerDev *ubc_dev, const GsvaCohMsgV1 *msg)
@@ -1541,6 +1553,9 @@ void gsva_coh_handle_rx_token_revoke(BusControllerDev *ubc_dev, const GsvaCohMsg
             &ubc_dev->gsva_home, ubc_dev->parent.cna,
             g_gsva_route_default_table, &msg->key, msg->source_cna,
             token_id, new_token_value, false);
+        if (rc == GSVA_OK) {
+            rc = ubc_uflow_managed_invalidate(ubc_dev, &msg->key, true);
+        }
     }
     qemu_log("GSVA_COH: rx TOKEN_REVOKE applied from cna=%" PRIu32
              " segment_id=%#" PRIx64 " token_id=%" PRIu32 " rc=%d\n",

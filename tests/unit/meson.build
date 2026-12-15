@@ -56,6 +56,7 @@ tests = {
     meson.project_source_root() / 'hw/ub/ub_obmm_remote_model.c'
   ],
   'test-linqu-bridge-lock': [],
+  'test-uflow-managed': [],
   'test-gsva-route-lifetime': [qom,
     meson.project_source_root() / 'hw/ub/gsva_route.c',
     meson.project_source_root() / 'hw/ub/gsva_key.c'

@@ -231,8 +231,13 @@ int gsva_home_resolve_export(const GsvaHomeTable *table, uint32_t local_cna,
         bool same_range = identity->key.home_va == address &&
                           identity->key.size == length;
 
-        if (!same_export &&
-            !overlaps(&identity->key, address, length)) {
+        /*
+         * OBMM can recycle a numeric export ID after revoke and drain.
+         * Keep the tombstone authoritative for its entire address range,
+         * but do not claim a disjoint legacy export by ID alone.
+         */
+        if (!overlaps(&identity->key, address, length) &&
+            (!same_export || (!binding->active && !binding->users))) {
             continue;
         }
         if (!same_export || !same_range || identity->home_cna != local_cna) {

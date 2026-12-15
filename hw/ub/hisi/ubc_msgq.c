@@ -17,6 +17,8 @@
 #include "qemu/osdep.h"
 #include "qemu/module.h"
 #include "qemu/log.h"
+#include "hw/ub/uflow_bounded_log.h"
+#define qemu_log(...) UFLOW_BOUNDED_LOG(__VA_ARGS__)
 #include "hw/qdev-properties.h"
 #include "hw/ub/ub.h"
 #include "hw/ub/ub_bus.h"
